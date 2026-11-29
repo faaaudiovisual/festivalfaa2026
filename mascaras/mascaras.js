@@ -9,6 +9,8 @@
 var MODEL = 'https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/latest/blaze_face_short_range.tflite';
 var WASM = './mp/vision_wasm_internal.wasm';
 var WASM_BYTES = 14665716, MODEL_BYTES = 230000; /* tamaños reales, por si el servidor no los informa */
+/* modelo pesado, solo para el modo foto: 478 puntos de la cara con su profundidad (~3,7 MB) */
+var LMODEL = 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task', LMODEL_BYTES = 3758596;
 var $ = function (id) { return document.getElementById(id); };
 var cv = $('cv'), ctx = cv.getContext('2d'), vid = $('vid');
 var delegate = '', detector = null, stream = null, facing = 'user', mask = 'tera-rosa';
@@ -120,7 +122,13 @@ function headFrame(P, tr, now) {
   }
   var Z = cross(X, Y);
   var O = [mx - dot(rx, CANM), my - dot(ry, CANM), 0], s = k * UNIT;
-  var F = { O: O, s: s, X: X, Y: Y, Z: Z, f: cv.width * 1.6, A: ANCH };
+  return makeFrame(O, s, X, Y, Z, cv.width * 1.6);
+}
+
+/* el marco de una cabeza: origen en la imagen (entre las pupilas), tamaño de la unidad en píxeles, ejes de la cabeza
+   vistos en la imagen y distancia focal (para la perspectiva) */
+function makeFrame(O, s, X, Y, Z, f) {
+  var F = { O: O, s: s, X: X, Y: Y, Z: Z, f: f, A: ANCH };
   F.world = function (m) { return add(O, mul(add(add(mul(X, m[0]), mul(Y, m[1])), mul(Z, m[2])), s)); };
   F.proj = function (m) {
     var w = F.world(m), kk = F.f / (F.f + (w[2] - O[2]));
@@ -400,18 +408,24 @@ function render(now, s) {
   var W = cv.width, H = cv.height; s = s || 1;
   ctx.setTransform(s, 0, 0, s, 0, 0);
   if (facing === 'user') { ctx.setTransform(-s, 0, 0, s, W * s, 0); }
-  ctx.drawImage(vid, 0, 0, W, H);
+  drawScene(vid, W, H, faces.map(function (tr) { return function () { return headFrame(predicted(tr, now), tr, now); }; }));
+  ctx.setTransform(1, 0, 0, 1, 0, 0); drawFrame(ctx, W * s, H * s); /* el marco no se espeja */
+}
+
+/* dibuja la imagen de fondo y una máscara por cada marco (frames: funciones que arman el marco de cada cabeza) */
+function drawScene(src, W, H, frames) {
+  ctx.drawImage(src, 0, 0, W, H);
   var m = MASKS.filter(function (x) { return x.id === mask; })[0];
   if (!m || !m.fn) { return; }
-  faces.forEach(function (tr) {
-    F = headFrame(predicted(tr, now), tr, now); items = [];
+  frames.forEach(function (mk) {
+    F = mk(); items = [];
     m.fn();
-    /* la cabeza invisible: vuelve a dibujar el video real dentro del contorno de la cabeza, a la profundidad del centro
+    /* la cabeza invisible: vuelve a dibujar la imagen real dentro del contorno de la cabeza, a la profundidad del centro
        de la cabeza; lo que se dibujó antes (lo que está detrás) queda tapado por la cabeza de verdad */
     var head = F.head;
     items.push({ z: F.headZ, draw: function () {
       ctx.save(); ctx.beginPath(); head.forEach(function (p, i) { if (i) { ctx.lineTo(p[0], p[1]); } else { ctx.moveTo(p[0], p[1]); } });
-      ctx.closePath(); ctx.clip(); ctx.drawImage(vid, 0, 0, W, H); ctx.restore();
+      ctx.closePath(); ctx.clip(); ctx.drawImage(src, 0, 0, W, H); ctx.restore();
     } });
     items.sort(function (a, b) { return b.z - a.z; }).forEach(function (it) { it.draw(); });
   });
@@ -442,25 +456,48 @@ function grab(url, approx, onp) {
   });
 }
 
-var prog = { wasm: 0, model: 0 };
+var prog = { wasm: 0, model: 0, lm: 0, heavy: false };
 function showProgress() {
-  var p = (prog.wasm * WASM_BYTES + prog.model * MODEL_BYTES) / (WASM_BYTES + MODEL_BYTES);
+  if (prog.heavy && prog.base) { $('nivel').setAttribute('y', String(118 - 104 * prog.lm)); return; }
+  var n = WASM_BYTES + MODEL_BYTES + (prog.heavy ? LMODEL_BYTES : 0);
+  var p = (prog.wasm * WASM_BYTES + prog.model * MODEL_BYTES + (prog.heavy ? prog.lm * LMODEL_BYTES : 0)) / n;
   $('nivel').setAttribute('y', String(118 - 104 * p));
   $('meter').setAttribute('aria-valuenow', String(Math.round(p * 100)));
 }
 
-function loadDetector() {
-  var mpP = import('./mp/vision_bundle.mjs');
-  var wasmP = grab(WASM, WASM_BYTES, function (p) { prog.wasm = p; showProgress(); });
-  var modelP = grab(MODEL, MODEL_BYTES, function (p, total) { MODEL_BYTES = total; prog.model = p; showProgress(); });
-  return Promise.all([mpP, wasmP, modelP]).then(function (r) {
-    var mp = r[0], wasmUrl = URL.createObjectURL(new Blob([r[1]], { type: 'application/wasm' })), model = r[2];
-    return mp.FilesetResolver.forVisionTasks('./mp').then(function (files) {
-      files.wasmBinaryPath = wasmUrl;
-      var opts = function (delegate) { return { baseOptions: { modelAssetBuffer: new Uint8Array(model), delegate: delegate }, runningMode: 'VIDEO', minDetectionConfidence: 0.5 }; };
-      return mp.FaceDetector.createFromOptions(files, opts('GPU')).then(function (d) { delegate = 'GPU'; return d; }).catch(function () { delegate = 'CPU'; return mp.FaceDetector.createFromOptions(files, opts('CPU')); });
+/* el motor y el modelo chico se bajan una sola vez y los comparten la cámara y el modo foto */
+var engineP = null, modelP = null;
+function loadEngine() {
+  if (!engineP) {
+    var mpP = import('./mp/vision_bundle.mjs');
+    var wasmP = grab(WASM, WASM_BYTES, function (p) { prog.wasm = p; showProgress(); });
+    engineP = Promise.all([mpP, wasmP]).then(function (r) {
+      var mp = r[0], wasmUrl = URL.createObjectURL(new Blob([r[1]], { type: 'application/wasm' }));
+      return mp.FilesetResolver.forVisionTasks('./mp').then(function (files) { files.wasmBinaryPath = wasmUrl; return { mp: mp, files: files }; });
     });
+    engineP.catch(function () { engineP = null; });
+  }
+  return engineP;
+}
+function loadModel() {
+  if (!modelP) {
+    modelP = grab(MODEL, MODEL_BYTES, function (p, total) { MODEL_BYTES = total; prog.model = p; showProgress(); });
+    modelP.catch(function () { modelP = null; });
+  }
+  return modelP;
+}
+/* crea una tarea de MediaPipe en la placa de video; si no se puede, en el procesador */
+function create(Task, buf, extra) {
+  return loadEngine().then(function (e) {
+    var opts = function (d) { var o = { baseOptions: { modelAssetBuffer: new Uint8Array(buf), delegate: d } }; for (var k in extra) { o[k] = extra[k]; } return o; };
+    return e.mp[Task].createFromOptions(e.files, opts('GPU')).then(function (t) { t.dlg = 'GPU'; return t; })
+      .catch(function () { return e.mp[Task].createFromOptions(e.files, opts('CPU')).then(function (t) { t.dlg = 'CPU'; return t; }); });
   });
+}
+function loadDetector() {
+  return Promise.all([loadEngine(), loadModel()]).then(function (r) {
+    return create('FaceDetector', r[1], { runningMode: 'VIDEO', minDetectionConfidence: 0.5 });
+  }).then(function (d) { delegate = d.dlg; return d; });
 }
 
 function say(t, ms) {
@@ -473,6 +510,7 @@ $('start').addEventListener('click', function () {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { $('note').textContent = 'Este navegador no deja usar la cámara.'; b.disabled = true; return; }
   b.disabled = true;
   startCamera().then(function () {
+    camOn = true;
     [].forEach.call(box.querySelectorAll('p,.go'), function (el) { el.hidden = true; });
     $('meter').hidden = false; running = true; loop();
     return loadDetector().then(function (d) { detector = d; }).catch(function () {
@@ -488,14 +526,15 @@ $('flip').addEventListener('click', function () {
   startCamera().catch(function () { facing = 'user'; startCamera(); });
 });
 
-$('ttl').addEventListener('click', function () { var el = $('stats'); el.hidden = !el.hidden; showStats(); });
+$('ttl').addEventListener('click', function () { var el = $('stats'); el.hidden = !el.hidden; if (still) { showStill(); } else { showStats(); } });
 
 /* ---------- Selector ---------- */
-$('chips').innerHTML = MASKS.map(function (m) { return '<button class="chip" type="button" data-m="' + m.id + '" aria-pressed="' + (m.id === mask) + '">' + m.name + '</button>'; }).join('');
+$('chips').innerHTML = '<span class="lab">Máscara</span>' + MASKS.map(function (m) { return '<button class="chip" type="button" data-m="' + m.id + '" aria-pressed="' + (m.id === mask) + '">' + m.name + '</button>'; }).join('');
 $('chips').addEventListener('click', function (e) {
   var b = e.target.closest('[data-m]'); if (!b) { return; }
   mask = b.dataset.m;
-  [].forEach.call(this.children, function (c) { c.setAttribute('aria-pressed', String(c === b)); });
+  [].forEach.call(this.querySelectorAll('[data-m]'), function (c) { c.setAttribute('aria-pressed', String(c === b)); });
+  if (still) { drawStill(); }
 });
 
 /* ---------- Guardar ---------- */
@@ -516,17 +555,107 @@ function save(blob, name) {
 /* ---------- Foto: se vuelve a dibujar el cuadro a la resolución completa de la cámara ---------- */
 function photo() {
   if (!running || !cv.width) { return; }
-  var s = Math.max(1, vid.videoWidth / cv.width), W = Math.round(cv.width * s), H = Math.round(cv.height * s), band = Math.round(W * 0.12);
-  var out = document.createElement('canvas'); out.width = W; out.height = H + band;
-  var o = out.getContext('2d'), keep = ctx;
-  ctx = o;
-  try { faces = tracks.filter(function (tr) { return tr.pts; }); render(performance.now(), s); } finally { ctx = keep; }
-  o.setTransform(1, 0, 0, 1, 0, 0);
-  o.fillStyle = '#1F3A12'; o.fillRect(0, H, W, band);
-  var pad = band * 0.2;
-  if (logo.complete && logo.naturalWidth) { var lh = band * 0.56, lw = lh * logo.naturalWidth / logo.naturalHeight; o.drawImage(logo, pad, H + (band - lh) / 2, lw, lh); }
-  o.fillStyle = '#F4F7D9'; o.font = '700 ' + Math.round(band * 0.26) + 'px system-ui,sans-serif'; o.textAlign = 'right'; o.textBaseline = 'middle';
-  o.fillText('equipo FAA! 2026', W - pad, H + band / 2);
+  var s = Math.max(1, vid.videoWidth / cv.width);
+  faces = tracks.filter(function (tr) { return tr.pts; });
+  saveJpg(capture(Math.round(cv.width * s), Math.round(cv.height * s), function () { render(performance.now(), s); }));
+}
+
+/* dibuja en un lienzo aparte de W×H (el marco ya va adentro del cuadro, igual que en la vista previa) */
+function capture(W, H, draw) {
+  var out = document.createElement('canvas'); out.width = W; out.height = H;
+  var keep = ctx; ctx = out.getContext('2d');
+  try { draw(); } finally { ctx = keep; }
+  return out;
+}
+
+/* ---------- Marcos: con las piezas de la identidad del FAA! 2026 (las mismas de la guía y los juegos) ---------- */
+function img(src) { var i = new Image(); i.src = src; return i; }
+var ART = {
+  sFaa: img('../juego/escenarios/sello-faa.webp'), s26: img('../juego/escenarios/sello-26.webp'), sello: img('../juego/escenarios/sello.webp'),
+  franjas: img('../juego/escenarios/franjas.webp'), faa: img('../juego/escenarios/faa.webp'), liquido: img('../juego/escenarios/liquido.webp'),
+  n26: img('../juego/n26.png'), cine: img('../juego/escenarios/cine.webp')
+};
+function ok(i) { return i.complete && i.naturalWidth > 0; }
+/* dibuja una imagen con su proporción, a lo alto h, desde (x, y); ax/ay: 0 = borde izquierdo/superior, 1 = derecho/inferior */
+function put(o, i, x, y, h, ax, ay, rot) {
+  if (!ok(i)) { return; }
+  var w = h * i.naturalWidth / i.naturalHeight;
+  o.save(); o.translate(x, y); if (rot) { o.rotate(rot); } o.drawImage(i, -w * ax, -h * ay, w, h); o.restore();
+}
+/* borde de grosor t (abajo tb) relleno con una textura de la identidad; tile: ancho de cada repetición */
+function border(o, W, H, t, tb, i, tile, fallback) {
+  o.save(); o.beginPath(); o.rect(0, 0, W, H);
+  var r = t * 0.6, x0 = t, y0 = t, x1 = W - t, y1 = H - tb;
+  o.moveTo(x0 + r, y0); o.arcTo(x0, y0, x0, y1, r); o.arcTo(x0, y1, x1, y1, r); o.arcTo(x1, y1, x1, y0, r); o.arcTo(x1, y0, x0, y0, r); o.closePath();
+  var pat = ok(i) ? o.createPattern(i, 'repeat') : null;
+  if (pat && pat.setTransform) { var k = tile / i.naturalWidth; pat.setTransform(new DOMMatrix([k, 0, 0, k, 0, 0])); o.fillStyle = pat; }
+  else { o.fillStyle = fallback; }
+  o.fill('evenodd'); o.restore();
+}
+function logoPill(o, cx, cy, h) {
+  if (!ok(logo)) { return; }
+  var lw = h * logo.naturalWidth / logo.naturalHeight, px = h * 0.45, py = h * 0.32;
+  o.fillStyle = '#1F3A12'; o.beginPath();
+  if (o.roundRect) { o.roundRect(cx - lw / 2 - px, cy - h / 2 - py, lw + 2 * px, h + 2 * py, h); } else { o.rect(cx - lw / 2 - px, cy - h / 2 - py, lw + 2 * px, h + 2 * py); }
+  o.fill(); o.drawImage(logo, cx - lw / 2, cy - h / 2, lw, h);
+}
+var FRAMES = [
+  { id: 'none', name: 'Sin marco', draw: function () {} },
+  { id: 'franja', name: 'Franja', draw: function (o, W, H, u) {
+    var b = u * 0.13, pad = b * 0.28;
+    o.fillStyle = '#1F3A12'; o.fillRect(0, H - b, W, b);
+    put(o, logo, pad, H - b / 2, b * 0.5, 0, 0.5);
+    o.fillStyle = '#F4F7D9'; o.font = '700 ' + Math.round(b * 0.24) + 'px system-ui,sans-serif'; o.textAlign = 'right'; o.textBaseline = 'middle';
+    o.fillText('equipo FAA! 2026', W - pad, H - b / 2);
+  } },
+  { id: 'sellos', name: 'Sellos', draw: function (o, W, H, u) {
+    var d = u * 0.27;
+    put(o, ART.sFaa, u * 0.04, u * 0.04, d, 0, 0, -0.12);
+    put(o, ART.s26, W - u * 0.04, H - u * 0.04, d * 1.05, 1, 1, 0.1);
+  } },
+  { id: 'franjas', name: 'Franjas', draw: function (o, W, H, u) {
+    var t = u * 0.055, tb = u * 0.15;
+    border(o, W, H, t, tb, ART.franjas, u * 0.5, '#E9C77A');
+    logoPill(o, W / 2, H - tb / 2, tb * 0.36);
+  } },
+  { id: 'rosa', name: 'Rosa', draw: function (o, W, H, u) {
+    var t = u * 0.06;
+    border(o, W, H, t, t, ART.faa, u * 0.55, '#FF0F5C');
+    put(o, ART.s26, W - t * 0.4, H - t * 0.4, u * 0.24, 1, 1, 0.12);
+  } },
+  { id: 'liquido', name: 'Líquido', draw: function (o, W, H, u) {
+    var t = u * 0.06;
+    border(o, W, H, t, t, ART.liquido, u * 0.8, '#D9A24A');
+    put(o, ART.n26, t * 0.6, H - t * 0.6, u * 0.2, 0, 1, -0.08);
+    put(o, ART.sello, W - t * 0.5, t * 0.5, u * 0.22, 1, 0, 0.1);
+  } },
+  { id: 'esferas', name: 'Esferas', draw: function (o, W, H, u) {
+    var ball = function (x, y, r) {
+      var g = o.createRadialGradient(x - r * 0.35, y - r * 0.35, r * 0.05, x, y, r);
+      g.addColorStop(0, '#E8894A'); g.addColorStop(0.55, '#B4511F'); g.addColorStop(1, '#6E260C');
+      o.fillStyle = g; o.beginPath(); o.arc(x, y, r, 0, Math.PI * 2); o.fill();
+      o.strokeStyle = '#A9C9C6'; o.lineWidth = r * 0.07; o.stroke();
+    };
+    ball(W + u * 0.04, -u * 0.04, u * 0.3); ball(-u * 0.04, H + u * 0.04, u * 0.3);
+    put(o, logo, W - u * 0.035, u * 0.035, u * 0.075, 1, 0);
+    put(o, ART.n26, u * 0.015, H - u * 0.015, u * 0.17, 0, 1);
+  } }
+];
+var frame = 'franja';
+try { var fsv = localStorage.getItem('faa26-marco'); if (FRAMES.some(function (x) { return x.id === fsv; })) { frame = fsv; } } catch (e) {}
+function drawFrame(o, W, H) {
+  var fr = FRAMES.filter(function (x) { return x.id === frame; })[0];
+  if (fr) { o.save(); fr.draw(o, W, H, Math.min(W, H)); o.restore(); }
+}
+$('frames').innerHTML = '<span class="lab">Marco</span>' + FRAMES.map(function (x) { return '<button class="chip" type="button" data-f="' + x.id + '" aria-pressed="' + (x.id === frame) + '">' + x.name + '</button>'; }).join('');
+$('frames').addEventListener('click', function (e) {
+  var b = e.target.closest('[data-f]'); if (!b || recording) { return; }
+  frame = b.dataset.f;
+  try { localStorage.setItem('faa26-marco', frame); } catch (er) {}
+  [].forEach.call(this.querySelectorAll('[data-f]'), function (c) { c.setAttribute('aria-pressed', String(c === b)); });
+  if (still) { drawStill(); }
+});
+function saveJpg(out) {
   var fl = $('flash'); fl.classList.add('on'); setTimeout(function () { fl.classList.remove('on'); }, 60);
   out.toBlob(function (blob) { if (blob) { save(blob, 'faa2026-' + stamp() + '.jpg'); } }, 'image/jpeg', 0.95);
 }
@@ -574,11 +703,13 @@ function stopRec() {
 }
 
 $('shot').addEventListener('click', function () {
+  if (still) { saveJpg(capture(still.W, still.H, drawStill)); return; }
   if (mode === 'foto') { photo(); }
   else if (recording) { stopRec(); }
   else if (running) { startRec(); }
 });
 $('mode').addEventListener('click', function () {
+  if (still) { exitStill(); return; }
   if (recording) { return; }
   mode = mode === 'foto' ? 'video' : 'foto';
   this.textContent = mode === 'foto' ? 'Video' : 'Foto';
@@ -587,7 +718,232 @@ $('mode').addEventListener('click', function () {
   $('shot').setAttribute('aria-label', mode === 'foto' ? 'Sacar foto' : 'Grabar video');
 });
 
+/* ---------- Modo foto: una imagen de la galería, analizada con el modelo pesado ----------
+   1) El detector chico recorre la foto entera y después por partes cada vez más chicas (mosaicos que se pisan a la mitad),
+      así encuentra también las caras chiquitas del fondo de una foto grupal.
+   2) Cada cara encontrada se recorta y pasa por el Face Landmarker: 478 puntos de la cara. Si no confirma que es una cara,
+      se descarta (así se filtran los falsos positivos de los mosaicos).
+   3) La pose se ajusta con esos ~400 puntos contra el modelo de cara de MediaPipe (sin labios ni párpados, que se mueven),
+      con el mismo método que en vivo pero con muchos más puntos: mucho más precisa. */
+var still = null, camOn = false, heavyP = null, CANON = null, CANF = null;
+var MAXS = 4096; /* lado mayor con el que se trabaja (y se guarda) la foto */
+/* corrección entre el modelo de cara de MediaPipe y el de la cámara en vivo, para que la tera quede igual en los dos modos */
+var CAL = { pitch: -0.155, d: [0, 0, 0] }; /* medido: el modelo de MediaPipe queda ~9° más inclinado hacia atrás */
+
+function inv3(a) {
+  var det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+  return [
+    [(a[1][1] * a[2][2] - a[1][2] * a[2][1]) / det, (a[0][2] * a[2][1] - a[0][1] * a[2][2]) / det, (a[0][1] * a[1][2] - a[0][2] * a[1][1]) / det],
+    [(a[1][2] * a[2][0] - a[1][0] * a[2][2]) / det, (a[0][0] * a[2][2] - a[0][2] * a[2][0]) / det, (a[0][2] * a[1][0] - a[0][0] * a[1][2]) / det],
+    [(a[1][0] * a[2][1] - a[1][1] * a[2][0]) / det, (a[0][1] * a[2][0] - a[0][0] * a[2][1]) / det, (a[0][0] * a[1][1] - a[0][1] * a[1][0]) / det]
+  ];
+}
+/* prepara un modelo para el ajuste: puntos en cm (mismo sistema que CAN) y pesos */
+function prepModel(pts, w) {
+  var ws = 0, M = [0, 0, 0], g = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+  pts.forEach(function (p, n) { ws += w[n]; M = add(M, mul(p, w[n])); });
+  M = mul(M, 1 / ws);
+  var C = pts.map(function (p) { return sub(p, M); });
+  C.forEach(function (p, n) { for (var i = 0; i < 3; i++) { for (var j = 0; j < 3; j++) { g[i][j] += w[n] * p[i] * p[j]; } } });
+  return { C: C, M: M, w: w, ws: ws, G: inv3(g) };
+}
+/* pose por ortografía y escala con N puntos (P: puntos en la imagen, en el mismo orden que el modelo) */
+function posFit(P, md, fl, cal) {
+  var n = P.length, mx = 0, my = 0, i, w = md.w;
+  for (i = 0; i < n; i++) { mx += w[i] * P[i][0]; my += w[i] * P[i][1]; }
+  mx /= md.ws; my /= md.ws;
+  var bx = [0, 0, 0], by = [0, 0, 0];
+  for (i = 0; i < n; i++) { bx = add(bx, mul(md.C[i], w[i] * (P[i][0] - mx))); by = add(by, mul(md.C[i], w[i] * (P[i][1] - my))); }
+  var rx = [dot(md.G[0], bx), dot(md.G[1], bx), dot(md.G[2], bx)], ry = [dot(md.G[0], by), dot(md.G[1], by), dot(md.G[2], by)];
+  var k = (len(rx) + len(ry)) / 2, r0 = norm(rx), r1 = norm(sub(ry, mul(r0, dot(ry, r0)))), r2 = cross(r0, r1);
+  var X = [r0[0], r1[0], r2[0]], Y = [r0[1], r1[1], r2[1]], Z = cross(X, Y);
+  var O = [mx - dot(rx, md.M), my - dot(ry, md.M), 0], s = k * UNIT;
+  if (cal) {
+    var c = Math.cos(cal.pitch), sn = Math.sin(cal.pitch), Y2 = add(mul(Y, c), mul(Z, sn)), Z2 = add(mul(Y, -sn), mul(Z, c));
+    Y = Y2; Z = Z2;
+    O = add(O, mul(add(add(mul(X, cal.d[0]), mul(Y, cal.d[1])), mul(Z, cal.d[2])), s)); O[2] = 0;
+  }
+  return makeFrame(O, s, X, Y, Z, fl);
+}
+var CAN6 = prepModel(CAN, WGT);
+
+function loadHeavy() {
+  if (!heavyP) {
+    prog.heavy = true; prog.base = prog.wasm === 1 && prog.model === 1; showProgress();
+    var lmP = grab(LMODEL, LMODEL_BYTES, function (p, total) { LMODEL_BYTES = total; prog.lm = p; showProgress(); });
+    var cP = fetch('canon.json').then(function (r) { if (!r.ok) { throw new Error('canon'); } return r.json(); });
+    heavyP = Promise.all([loadModel(), lmP, cP]).then(function (r) {
+      CANON = r[2].map(function (q) { return q[0]; });
+      CANF = prepModel(r[2].map(function (q) { return [q[1], q[2], q[3]]; }), r[2].map(function () { return 1; }));
+      return Promise.all([
+        create('FaceDetector', r[0], { runningMode: 'IMAGE', minDetectionConfidence: 0.45 }),
+        create('FaceLandmarker', r[1], { runningMode: 'IMAGE', numFaces: 3, minFaceDetectionConfidence: 0.5, minFacePresenceConfidence: 0.6 })
+      ]);
+    }).then(function (t) { return { fd: t[0], lm: t[1] }; });
+    heavyP.catch(function () { heavyP = null; prog.heavy = false; });
+  }
+  return heavyP;
+}
+
+function readImage(file) {
+  var viaImg = function () {
+    return new Promise(function (ok, bad) {
+      var im = new Image(), u = URL.createObjectURL(file);
+      im.onload = function () { ok(im); setTimeout(function () { URL.revokeObjectURL(u); }, 1000); };
+      im.onerror = bad; im.src = u;
+    });
+  };
+  if (window.createImageBitmap) { return createImageBitmap(file, { imageOrientation: 'from-image' }).catch(viaImg); }
+  return viaImg();
+}
+
+/* posiciones de los mosaicos a lo largo de un lado de N píxeles, con mosaicos de t y pisándose a la mitad */
+function steps(N, t) {
+  if (t >= N - 1) { return [0]; }
+  var n = Math.ceil((N - t) / (t / 2)), out = [];
+  for (var i = 0; i <= n; i++) { out.push(Math.round(i * (N - t) / n)); }
+  return out;
+}
+function overlap(a, b) {
+  var ix = Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x)), iy = Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
+  var I = ix * iy, sa = a.w * a.h, sb = b.w * b.h;
+  return Math.max(I / (sa + sb - I), I / Math.min(sa, sb) * 0.5);
+}
+function findFaces(src, W, H, fd) {
+  var L = Math.max(W, H), minT = Math.max(256, L / 8), cands = [], tc = document.createElement('canvas'), tx = tc.getContext('2d'), tiles = 0;
+  for (var t = L; t >= minT * 0.99; t /= 2) {
+    var tw = Math.min(W, Math.round(t)), th = Math.min(H, Math.round(t)), k = Math.min(1, 384 / Math.max(tw, th));
+    tc.width = Math.round(tw * k); tc.height = Math.round(th * k);
+    steps(H, th).forEach(function (y) {
+      steps(W, tw).forEach(function (x) {
+        tx.drawImage(src, x, y, tw, th, 0, 0, tc.width, tc.height); tiles++;
+        var res = fd.detect(tc);
+        (res.detections || []).forEach(function (d) {
+          var b = d.boundingBox, sc = d.categories && d.categories[0] ? d.categories[0].score : 0;
+          cands.push({ x: x + b.originX / k, y: y + b.originY / k, w: b.width / k, h: b.height / k, sc: sc,
+            kp: (d.keypoints || []).map(function (q) { return [x + q.x * tw, y + q.y * th, 0]; }) });
+        });
+      });
+    });
+  }
+  cands.sort(function (a, b) { return b.sc - a.sc; });
+  var keep = [];
+  cands.forEach(function (c) { if (!keep.some(function (q) { return overlap(q, c) > 0.3; })) { keep.push(c); } });
+  return { list: keep, tiles: tiles };
+}
+/* recorta alrededor de una cara y la pasa por el modelo pesado; devuelve los 478 puntos en píxeles de la foto */
+function refine(src, W, H, c, lm, cc, cx) {
+  var side = Math.max(c.w, c.h) * 2.6, x0 = c.x + c.w / 2 - side / 2, y0 = c.y + c.h / 2 - side / 2;
+  var S = Math.round(Math.max(256, Math.min(512, side))), k = S / side;
+  cc.width = S; cc.height = S; cx.fillStyle = '#000'; cx.fillRect(0, 0, S, S);
+  var sx = Math.max(0, x0), sy = Math.max(0, y0), ex = Math.min(W, x0 + side), ey = Math.min(H, y0 + side);
+  if (ex <= sx || ey <= sy) { return null; }
+  cx.drawImage(src, sx, sy, ex - sx, ey - sy, (sx - x0) * k, (sy - y0) * k, (ex - sx) * k, (ey - sy) * k);
+  var r = lm.detect(cc), best = null, bd = Infinity;
+  (r.faceLandmarks || []).forEach(function (f) { var d = Math.hypot(f[4].x - 0.5, f[4].y - 0.5); if (d < bd) { bd = d; best = f; } });
+  if (!best || bd > 0.3) { return null; }
+  return best.map(function (q) { return [x0 + q.x * side, y0 + q.y * side, 0]; });
+}
+
+function analyze(src, W, H, m) {
+  var t0 = performance.now(), found = findFaces(src, W, H, m.fd), cc = document.createElement('canvas'), cx = cc.getContext('2d');
+  var heads = [], fl = W * 1.6, nMesh = 0;
+  found.list.forEach(function (c) {
+    var L = refine(src, W, H, c, m.lm, cc, cx), P, eye, mk;
+    if (L) {
+      P = CANON.map(function (i) { return L[i]; });
+      eye = [(L[33][0] + L[133][0] + L[362][0] + L[263][0]) / 4, (L[33][1] + L[133][1] + L[362][1] + L[263][1]) / 4];
+      mk = (function (P) { return function () { return posFit(P, CANF, fl, CAL); }; })(P);
+      nMesh++;
+    } else if (c.sc >= 0.75 && c.kp.length >= 6) {
+      /* el modelo pesado no la confirmó pero el detector está muy seguro: se usa la pose de 6 puntos, como en vivo */
+      P = c.kp.slice(0, 6); eye = [(P[0][0] + P[1][0]) / 2, (P[0][1] + P[1][1]) / 2];
+      mk = (function (P) { return function () { return posFit(P, CAN6, fl); }; })(P);
+    } else { return; }
+    var span = Math.max(c.w, c.h);
+    if (heads.some(function (h) { return Math.hypot(h.eye[0] - eye[0], h.eye[1] - eye[1]) < span * 0.3; })) { return; }
+    heads.push({ eye: eye, mk: mk, mesh: !!L });
+  });
+  return { heads: heads, tiles: found.tiles, cands: found.list.length, mesh: nMesh, ms: performance.now() - t0, dlg: m.lm.dlg };
+}
+
+function drawStill() {
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  drawScene(still.src, still.W, still.H, still.heads.map(function (h) { return h.mk; }));
+  ctx.setTransform(1, 0, 0, 1, 0, 0); drawFrame(ctx, still.W, still.H);
+}
+function showStill() {
+  if (cv.width !== still.W || cv.height !== still.H) { cv.width = still.W; cv.height = still.H; }
+  drawStill();
+  var el = $('stats'), r = still.info;
+  if (r) { el.textContent = 'Foto ' + still.W + '×' + still.H + ' · ' + still.heads.length + (still.heads.length === 1 ? ' cara' : ' caras') + ' (' + r.mesh + ' con 478 pts) · ' + r.tiles + ' mosaicos · ' + Math.round(r.ms) + ' ms · ' + r.dlg; }
+}
+
+/* el cartel del principio también sirve para «esperando el modelo» */
+var ovTitle = $('ov').querySelector('h2').textContent;
+function busy(on, title) {
+  var box = $('ov').querySelector('.box');
+  $('ov').hidden = !on;
+  if (!on) { return; }
+  box.querySelector('h2').textContent = title;
+  [].forEach.call(box.querySelectorAll('p,.go'), function (el) { el.hidden = true; });
+  $('meter').hidden = false;
+}
+function resetOverlay() {
+  var box = $('ov').querySelector('.box');
+  box.querySelector('h2').textContent = ovTitle;
+  [].forEach.call(box.querySelectorAll('p,.go'), function (el) { el.hidden = false; });
+  $('start').disabled = false; $('meter').hidden = true; $('ov').hidden = false;
+}
+
+function enterStill(file) {
+  stopRec();
+  running = false;
+  if (stream) { stream.getTracks().forEach(function (t) { t.stop(); }); stream = null; }
+  document.body.classList.add('still');
+  $('mode').textContent = 'Cámara'; $('mode').setAttribute('aria-label', 'Volver a la cámara');
+  $('shot').classList.remove('vid'); $('shot').setAttribute('aria-label', 'Guardar foto');
+  busy(true, 'Buscando caras');
+  var job = Promise.all([readImage(file), loadHeavy()]);
+  job.then(function (r) {
+    var img = r[0], iw = img.naturalWidth || img.width, ih = img.naturalHeight || img.height, k = Math.min(1, MAXS / Math.max(iw, ih));
+    var src = document.createElement('canvas'); src.width = Math.round(iw * k); src.height = Math.round(ih * k);
+    src.getContext('2d').drawImage(img, 0, 0, src.width, src.height);
+    if (img.close) { img.close(); }
+    prog.lm = 1; showProgress();
+    /* se deja dibujar el cartel lleno antes del cálculo, que traba la página un momento */
+    return new Promise(function (ok) { setTimeout(ok, 60); }).then(function () {
+      var info = analyze(src, src.width, src.height, r[1]);
+      still = { src: src, W: src.width, H: src.height, heads: info.heads, info: info };
+      if (/debug/.test(location.search)) { window.__still = still; }
+      busy(false); showStill();
+      var n = info.heads.length;
+      say(n ? (n === 1 ? 'Una cara' : n + ' caras') + ' · tocá el botón para guardar' : 'No encontré caras en esta foto', 4000);
+    });
+  }).catch(function (e) {
+    busy(false); exitStill();
+    say(heavyP || navigator.onLine ? 'No se pudo abrir la foto' : 'Sin señal: la primera vez hace falta conexión', 5000);
+  });
+}
+
+function exitStill() {
+  still = null;
+  document.body.classList.remove('still');
+  $('mode').textContent = mode === 'foto' ? 'Video' : 'Foto';
+  $('mode').setAttribute('aria-label', mode === 'foto' ? 'Pasar a video' : 'Pasar a foto');
+  $('shot').classList.toggle('vid', mode === 'video');
+  $('shot').setAttribute('aria-label', mode === 'foto' ? 'Sacar foto' : 'Grabar video');
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, cv.width, cv.height);
+  if (camOn) { tracks = []; faces = []; startCamera().then(function () { running = true; loop(); }).catch(function () { say('No se pudo abrir la cámara', 4000); }); }
+  else { resetOverlay(); }
+}
+
+function pick() { var f = $('file'); f.value = ''; f.click(); }
+$('gal').addEventListener('click', function () { if (!recording) { pick(); } });
+$('pick').addEventListener('click', pick);
+$('file').addEventListener('change', function () { if (this.files && this.files[0]) { enterStill(this.files[0]); } });
+
 document.addEventListener('visibilitychange', function () {
   if (document.hidden && stream) { stopRec(); stream.getTracks().forEach(function (t) { t.stop(); }); stream = null; running = false; }
-  else if (!document.hidden && !running && $('ov').hidden) { startCamera().then(function () { running = true; loop(); }); }
+  else if (!document.hidden && !running && $('ov').hidden && !still && !document.body.classList.contains('still')) { startCamera().then(function () { running = true; loop(); }); }
 });
