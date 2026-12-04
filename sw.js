@@ -1,7 +1,7 @@
 /* Service worker de la app pública del FAA! 2026.
    La app se guarda al instalar y funciona sin señal. datos.json y los calendarios se piden siempre
    a la red (si no hay señal, la última copia). Juegos y cámara se guardan aparte cuando se usan. */
-var VERSION = 'faap-1de3d1b580';
+var VERSION = 'faap-e623111483';
 var GAME = 'faap-juegos', MASK = 'faap-mascaras', TILES = 'faap-mapa';
 var SHELL = ['./', 'index.html', 'app.css', 'app.js', 'manifest.webmanifest', 'logo.webp', 'map.webp', 'icons/icon-192.png', 'datos.json', 'cronograma-faa-2026.pdf', 'vendor/leaflet.js', 'vendor/leaflet.css'];
 var GAME_FILES = ['juego/', 'juego/juego.js', 'juego/arte.js', 'juego/side.png', 'juego/back.png', 'juego/atlas.png', 'juego/n26.png', 'juego/carriles/', 'juego/carriles/carriles.js', 'juego/logros.js', 'juego/escenarios/sello-faa.webp',
